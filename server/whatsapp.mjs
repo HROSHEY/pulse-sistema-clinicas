@@ -212,7 +212,7 @@ export function createWhatsAppService(db, { dataDir = process.env.PULSO_WHATSAPP
         })),
       };
     }
-    return { activeProvider: conn.provider, providers };
+    return { activeProvider: conn.provider === "demo" ? "baileys" : conn.provider, providers };
   }
 
   function saveConfig(clinicId, provider, input = {}) {
@@ -296,6 +296,19 @@ export function createWhatsAppService(db, { dataDir = process.env.PULSO_WHATSAPP
   function getStatus(clinicId) {
     const conn = getConnection(clinicId);
     const provider = conn.provider;
+    if (provider === "demo") {
+      return {
+        provider: "baileys",
+        label: "WhatsApp simulado",
+        official: false,
+        banRisk: false,
+        status: "connected",
+        qrDataUrl: null,
+        connectedUser: { id: "demo", name: "Demonstração (nada é enviado de verdade)" },
+        lastError: null,
+        hasSavedSession: false,
+      };
+    }
     const def = WA_PROVIDERS[provider] || WA_PROVIDERS.baileys;
     if (provider === "baileys") {
       return { provider, label: def.label, official: false, banRisk: true, ...baileysState(clinicId) };
@@ -425,6 +438,10 @@ export function createWhatsAppService(db, { dataDir = process.env.PULSO_WHATSAPP
     const cfg = getProviderConfig(clinicId, provider);
 
     try {
+      if (provider === "demo") {
+        return { sent: true, waId: `sim_${crypto.randomBytes(6).toString("hex")}` };
+      }
+
       if (provider === "baileys") {
         const s = sessions.get(clinicId);
         if (!s?.sock || s.status !== "connected") {

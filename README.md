@@ -128,6 +128,8 @@ Coloque um proxy com HTTPS na frente: o do Dokploy ou Coolify, Caddy (`seu-domin
 | `PULSO_PUBLIC_URL` | Endereço da clínica na internet (ex.: `https://pulso.suaclinica.com.br`). É ele que vai nos links de confirmação, triagem e Pix. Sem ela, o Pulso usa o endereço por onde a equipe entrou no painel. |
 | `PULSO_TRUST_PROXY` | Proxy reverso confiável (ex.: `1`, `loopback`, `10.0.0.0/8`). |
 | `PULSO_DEMO=1` | Liga a clínica de demonstração (vem desligada). Não use num servidor aberto. |
+| `PULSO_DEMO_PASSWORD` | Senha opcional das contas de demonstração por nicho criadas por `npm run seed:demo`. |
+| `PULSO_DATASUS_MIRROR_REPO` | Espelho HTTP público do BDSIA usado automaticamente quando o FTP do DATASUS está inacessível (padrão `RenatoKR/SIASUS`; `0` desativa). |
 | `PULSO_PUBLIC_RATE_MAX` | Quantas gravações pelo site cada IP faz a cada 15 min (padrão `20`). |
 | `PULSO_PUBLIC_LINK_DAYS` | Dias depois da consulta em que os links de confirmação e triagem ainda abrem (padrão `7`). |
 | `PULSO_PUBLIC_CLINIC_LIST=1` | Mostra a lista pública de clínicas da instalação (vem fechada). |
@@ -177,6 +179,7 @@ No Docker: `docker exec -it pulso node scripts/usuario.mjs --email voce@clinica.
 | `npm run build` | Gera a interface de produção em `dist/`. |
 | `npm run typecheck` | Verifica os tipos TypeScript sem emitir arquivos. |
 | `npm start` | Inicia o servidor Express e serve a aplicação. |
+| `npm run seed:demo` | Popula a demonstração completa por nicho (clínica médica, odontologia e fisioterapia, com contratos, conversas simuladas e vínculos SUS; `--com-sus` sincroniza também a base BDSIA). |
 | `npm test` | Roda a bateria de testes: Pix, agenda, fila, recepção e caixa, prontuário, SUS, IA e segurança. |
 
 ## Estrutura do projeto

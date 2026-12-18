@@ -83,7 +83,12 @@ export function seedHistoricoFinanceiro(db, now = new Date()) {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
   const pick = (arr) => arr[Math.floor(rnd() * arr.length)];
-  const pats = db.prepare("SELECT id, name FROM patients WHERE clinic_id = 'cli_helena'").all();
+  const nomesAvulsos = [
+    "Marcos Pereira", "Juliana Castro", "Ricardo Alves", "Patrícia Lemos",
+    "Gustavo Ribeiro", "Camila Torres", "Eduardo Brandão", "Fernanda Lopes",
+    "Rafael Dantas", "Aline Moreira", "Thiago Barros", "Renata Freitas",
+    "Bruno Siqueira", "Vanessa Duarte", "Leandro Cunha", "Priscila Nunes",
+  ];
   const profs = ["prof_helena", "prof_rafael", "prof_camila"];
   const servicos = [
     ["Consulta Clínica Completa", 42000],
@@ -112,11 +117,11 @@ export function seedHistoricoFinanceiro(db, now = new Date()) {
     const volume = Math.round((30 + (11 - k) * 1.6) * (k === 6 ? 0.8 : 1) * (ultimoDia / 28));
     for (let i = 0; i < volume; i += 1) {
       const [nome, preco] = pick(servicos);
-      const p = pick(pats);
+      const nomePaciente = pick(nomesAvulsos);
       const dia = 1 + Math.floor(rnd() * ultimoDia);
       const at = quando(dia, 8 + Math.floor(rnd() * 10));
       n += 1;
-      ins.run(`tx_hist_${yy}${mm}_${i}`, p.id, pick(profs), "income", "consulta", `${nome} (${p.name})`, preco, pick(metodos), at.slice(0, 10), at, at);
+      ins.run(`tx_hist_${yy}${mm}_${i}`, null, pick(profs), "income", "consulta", `${nome} (${nomePaciente})`, preco, pick(metodos), at.slice(0, 10), at, at);
     }
     if (k === 0) continue;
     // Despesas do mês.

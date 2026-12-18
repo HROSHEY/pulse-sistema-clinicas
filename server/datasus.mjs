@@ -16,6 +16,7 @@ export const DEFAULT_DATASUS_DIR = path.join(DEFAULT_DATA_DIR, "datasus");
 export const DATASUS_FTP_HOST = "arpoador.datasus.gov.br";
 export const DATASUS_FTP_PORT = 21;
 export const DATASUS_FTP_DIR = "/siasus/sia";
+export const DEFAULT_DATASUS_MIRROR_REPO = "RenatoKR/SIASUS";
 export const SEVEN_ZIP_SIGNATURE = Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]);
 export const BDSIA_FILENAME_RE = /^BDSIA(\d{6})([a-z0-9]*)\.exe$/i;
 
@@ -482,77 +483,179 @@ function createFtpClient({ host = DATASUS_FTP_HOST, port = DATASUS_FTP_PORT, tim
   });
 }
 
-export async function listRemotePackages({
-  host = DATASUS_FTP_HOST,
-  port = DATASUS_FTP_PORT,
-  dir = DATASUS_FTP_DIR,
-  timeoutMs = 8000,
+function resolveMirrorRepo(customRepo) {
+  const raw = customRepo !== undefined ? customRepo : process.env.PULSO_DATASUS_MIRROR_REPO;
+  if (raw === "" || raw === "0" || raw === "false") return "";
+  return String(raw || DEFAULT_DATASUS_MIRROR_REPO).trim();
+}
+
+export async function listMirrorPackages({
+  repo = resolveMirrorRepo(),
+  timeoutMs = 10000,
 } = {}) {
-  const client = await createFtpClient({ host, port, timeoutMs });
-  try {
-    const rUser = await client.command("USER anonymous");
-    if (rUser.code === 331) {
-      const rPass = await client.command("PASS pulso@local");
-      if (rPass.code !== 230) throw new Error(`Falha login FTP: ${rPass.line}`);
-    } else if (rUser.code !== 230) {
-      throw new Error(`Falha usuário FTP: ${rUser.line}`);
-    }
-
-    const rCwd = await client.command(`CWD ${dir}`);
-    if (rCwd.code !== 250) throw new Error(`Falha CWD FTP: ${rCwd.line}`);
-
-    const rPasv = await client.command("PASV");
-    if (rPasv.code !== 227) throw new Error(`Falha PASV FTP: ${rPasv.line}`);
-    const endpoint = parsePasvEndpoint(rPasv.line);
-    if (!endpoint) throw new Error("Endereço PASV inválido do FTP.");
-
-    const dataPromise = new Promise((resolve, reject) => {
-      const dataSock = net.createConnection({ host: endpoint.host, port: endpoint.port });
-      dataSock.setTimeout(timeoutMs);
-      let raw = "";
-      dataSock.on("data", (d) => {
-        raw += d.toString("latin1");
-      });
-      dataSock.on("end", () => resolve(raw));
-      dataSock.on("timeout", () => {
-        dataSock.destroy();
-        reject(new Error("Timeout na listagem FTP DATASUS."));
-      });
-      dataSock.on("error", reject);
-    });
-
-    const rNlst = await client.command("NLST");
-    if (rNlst.code !== 150 && rNlst.code !== 125) {
-      throw new Error(`Falha NLST FTP: ${rNlst.line}`);
-    }
-    const listing = await dataPromise;
-    await client.readResponse().catch(() => null);
-
-    const files = listing
-      .split(/\r?\n/)
-      .map((l) => l.trim().split("/").pop())
-      .filter((name) => BDSIA_FILENAME_RE.test(name))
-      .sort(comparePackageNamesDesc);
-
-    return files.map((filename) => {
+  if (!repo || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+    throw new Error("Repositório espelho do DATASUS inválido ou desativado.");
+  }
+  const res = await fetch(`https://api.github.com/repos/${repo}/contents/bdsia`, {
+    headers: {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "pulso-datasus-sync",
+    },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) {
+    throw new Error(`Espelho HTTP respondeu ${res.status}.`);
+  }
+  const items = await res.json();
+  if (!Array.isArray(items)) {
+    throw new Error("Resposta inesperada do espelho HTTP.");
+  }
+  return items
+    .filter((item) => item && typeof item.name === "string" && BDSIA_FILENAME_RE.test(item.name))
+    .map((item) => item.name)
+    .sort(comparePackageNamesDesc)
+    .map((filename) => {
       const meta = parsePackageMeta(filename);
       return {
         filename,
         competencia: meta.competencia,
         competenciaLabel: formatCompetenciaLabel(meta.competencia),
         revision: meta.revision,
-        url: `ftp://${host}${dir}/${filename}`,
+        url: `https://raw.githubusercontent.com/${repo}/main/bdsia/${filename}`,
+        source: "mirror",
       };
     });
-  } finally {
-    client.close();
+}
+
+export async function downloadMirrorPackage(
+  filename,
+  destDir = resolveDatasusDir(),
+  { repo = resolveMirrorRepo(), timeoutMs = 90000 } = {},
+) {
+  if (!BDSIA_FILENAME_RE.test(String(filename || ""))) {
+    throw new Error("Nome de pacote BDSIA inválido.");
   }
+  if (!repo || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+    throw new Error("Repositório espelho do DATASUS inválido ou desativado.");
+  }
+  fs.mkdirSync(destDir, { recursive: true });
+  const safeName = path.basename(filename);
+  const finalPath = path.join(destDir, safeName);
+  const tmpPath = path.join(destDir, `${safeName}.part-${Date.now()}`);
+  const url = `https://raw.githubusercontent.com/${repo}/main/bdsia/${safeName}`;
+
+  try {
+    const res = await fetch(url, {
+      headers: { "User-Agent": "pulso-datasus-sync" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) {
+      throw new Error(`Pacote ${safeName} não encontrado no espelho HTTP (${res.status}).`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 1024 * 50 || buf.indexOf(SEVEN_ZIP_SIGNATURE) < 0) {
+      throw new Error("Pacote baixado do espelho HTTP está incompleto ou inválido.");
+    }
+    fs.writeFileSync(tmpPath, buf);
+    fs.renameSync(tmpPath, finalPath);
+    return { path: finalPath, filename: safeName, size: buf.length, source: "mirror" };
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignora
+    }
+    throw err;
+  }
+}
+
+export async function listRemotePackages({
+  host = DATASUS_FTP_HOST,
+  port = DATASUS_FTP_PORT,
+  dir = DATASUS_FTP_DIR,
+  timeoutMs = 8000,
+  allowMirror = true,
+} = {}) {
+  let ftpErr = null;
+  try {
+    const client = await createFtpClient({ host, port, timeoutMs: allowMirror ? Math.min(timeoutMs, 4500) : timeoutMs });
+    try {
+      const rUser = await client.command("USER anonymous");
+      if (rUser.code === 331) {
+        const rPass = await client.command("PASS pulso@local");
+        if (rPass.code !== 230) throw new Error(`Falha login FTP: ${rPass.line}`);
+      } else if (rUser.code !== 230) {
+        throw new Error(`Falha usuário FTP: ${rUser.line}`);
+      }
+
+      const rCwd = await client.command(`CWD ${dir}`);
+      if (rCwd.code !== 250) throw new Error(`Falha CWD FTP: ${rCwd.line}`);
+
+      const rPasv = await client.command("PASV");
+      if (rPasv.code !== 227) throw new Error(`Falha PASV FTP: ${rPasv.line}`);
+      const endpoint = parsePasvEndpoint(rPasv.line);
+      if (!endpoint) throw new Error("Endereço PASV inválido do FTP.");
+
+      const dataPromise = new Promise((resolve, reject) => {
+        const dataSock = net.createConnection({ host: endpoint.host, port: endpoint.port });
+        dataSock.setTimeout(timeoutMs);
+        let raw = "";
+        dataSock.on("data", (d) => {
+          raw += d.toString("latin1");
+        });
+        dataSock.on("end", () => resolve(raw));
+        dataSock.on("timeout", () => {
+          dataSock.destroy();
+          reject(new Error("Timeout na listagem FTP DATASUS."));
+        });
+        dataSock.on("error", reject);
+      });
+
+      const rNlst = await client.command("NLST");
+      if (rNlst.code !== 150 && rNlst.code !== 125) {
+        throw new Error(`Falha NLST FTP: ${rNlst.line}`);
+      }
+      const listing = await dataPromise;
+      await client.readResponse().catch(() => null);
+
+      const files = listing
+        .split(/\r?\n/)
+        .map((l) => l.trim().split("/").pop())
+        .filter((name) => BDSIA_FILENAME_RE.test(name))
+        .sort(comparePackageNamesDesc);
+
+      return files.map((filename) => {
+        const meta = parsePackageMeta(filename);
+        return {
+          filename,
+          competencia: meta.competencia,
+          competenciaLabel: formatCompetenciaLabel(meta.competencia),
+          revision: meta.revision,
+          url: `ftp://${host}${dir}/${filename}`,
+          source: "ftp",
+        };
+      });
+    } finally {
+      client.close();
+    }
+  } catch (err) {
+    ftpErr = err;
+  }
+
+  if (allowMirror && resolveMirrorRepo()) {
+    try {
+      return await listMirrorPackages({ timeoutMs: Math.max(timeoutMs, 8000) });
+    } catch {
+      // preserva erro original do FTP abaixo
+    }
+  }
+  throw ftpErr || new Error("Não foi possível listar pacotes do DATASUS.");
 }
 
 export async function downloadRemotePackage(
   filename,
   destDir = resolveDatasusDir(),
-  { host = DATASUS_FTP_HOST, port = DATASUS_FTP_PORT, dir = DATASUS_FTP_DIR, timeoutMs = 90000 } = {},
+  { host = DATASUS_FTP_HOST, port = DATASUS_FTP_PORT, dir = DATASUS_FTP_DIR, timeoutMs = 90000, allowMirror = true } = {},
 ) {
   if (!BDSIA_FILENAME_RE.test(String(filename || ""))) {
     throw new Error("Nome de pacote BDSIA inválido.");
@@ -562,71 +665,81 @@ export async function downloadRemotePackage(
   const finalPath = path.join(destDir, safeName);
   const tmpPath = path.join(destDir, `${safeName}.part-${Date.now()}`);
 
-  const client = await createFtpClient({ host, port, timeoutMs });
+  let ftpErr = null;
   try {
-    const rUser = await client.command("USER anonymous");
-    if (rUser.code === 331) {
-      const rPass = await client.command("PASS pulso@local");
-      if (rPass.code !== 230) throw new Error(`Falha login FTP: ${rPass.line}`);
-    }
-    const rCwd = await client.command(`CWD ${dir}`);
-    if (rCwd.code !== 250) throw new Error(`Falha CWD FTP: ${rCwd.line}`);
-    const rType = await client.command("TYPE I");
-    if (rType.code !== 200) throw new Error(`Falha TYPE I FTP: ${rType.line}`);
-
-    const rPasv = await client.command("PASV");
-    if (rPasv.code !== 227) throw new Error(`Falha PASV FTP: ${rPasv.line}`);
-    const endpoint = parsePasvEndpoint(rPasv.line);
-    if (!endpoint) throw new Error("Endereço PASV inválido.");
-
-    const ws = fs.createWriteStream(tmpPath);
-    let totalBytes = 0;
-
-    const downloadPromise = new Promise((resolve, reject) => {
-      const dataSock = net.createConnection({ host: endpoint.host, port: endpoint.port });
-      dataSock.setTimeout(timeoutMs);
-      dataSock.on("data", (chunk) => {
-        totalBytes += chunk.length;
-        ws.write(chunk);
-      });
-      dataSock.on("end", () => {
-        ws.end(() => resolve(totalBytes));
-      });
-      dataSock.on("timeout", () => {
-        dataSock.destroy();
-        ws.destroy();
-        reject(new Error("Timeout durante download do pacote BDSIA."));
-      });
-      dataSock.on("error", (err) => {
-        ws.destroy();
-        reject(err);
-      });
-    });
-
-    const rRetr = await client.command(`RETR ${safeName}`);
-    if (rRetr.code !== 150 && rRetr.code !== 125) {
-      ws.destroy();
-      throw new Error(`Pacote não encontrado no FTP (${rRetr.line}).`);
-    }
-
-    await downloadPromise;
-    await client.readResponse().catch(() => null);
-
-    if (totalBytes < 1024 * 50) {
-      throw new Error("Pacote baixado está incompleto ou corrompido.");
-    }
-    fs.renameSync(tmpPath, finalPath);
-    return { path: finalPath, filename: safeName, size: totalBytes };
-  } catch (err) {
+    const client = await createFtpClient({ host, port, timeoutMs: allowMirror ? Math.min(timeoutMs, 6000) : timeoutMs });
     try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {
-      // ignora
+      const rUser = await client.command("USER anonymous");
+      if (rUser.code === 331) {
+        const rPass = await client.command("PASS pulso@local");
+        if (rPass.code !== 230) throw new Error(`Falha login FTP: ${rPass.line}`);
+      }
+      const rCwd = await client.command(`CWD ${dir}`);
+      if (rCwd.code !== 250) throw new Error(`Falha CWD FTP: ${rCwd.line}`);
+      const rType = await client.command("TYPE I");
+      if (rType.code !== 200) throw new Error(`Falha TYPE I FTP: ${rType.line}`);
+
+      const rPasv = await client.command("PASV");
+      if (rPasv.code !== 227) throw new Error(`Falha PASV FTP: ${rPasv.line}`);
+      const endpoint = parsePasvEndpoint(rPasv.line);
+      if (!endpoint) throw new Error("Endereço PASV inválido.");
+
+      const ws = fs.createWriteStream(tmpPath);
+      let totalBytes = 0;
+
+      const downloadPromise = new Promise((resolve, reject) => {
+        const dataSock = net.createConnection({ host: endpoint.host, port: endpoint.port });
+        dataSock.setTimeout(timeoutMs);
+        dataSock.on("data", (chunk) => {
+          totalBytes += chunk.length;
+          ws.write(chunk);
+        });
+        dataSock.on("end", () => {
+          ws.end(() => resolve(totalBytes));
+        });
+        dataSock.on("timeout", () => {
+          dataSock.destroy();
+          ws.destroy();
+          reject(new Error("Timeout durante download do pacote BDSIA."));
+        });
+        dataSock.on("error", (err) => {
+          ws.destroy();
+          reject(err);
+        });
+      });
+
+      const rRetr = await client.command(`RETR ${safeName}`);
+      if (rRetr.code !== 150 && rRetr.code !== 125) {
+        ws.destroy();
+        throw new Error(`Pacote não encontrado no FTP (${rRetr.line}).`);
+      }
+
+      await downloadPromise;
+      await client.readResponse().catch(() => null);
+
+      if (totalBytes < 1024 * 50) {
+        throw new Error("Pacote baixado está incompleto ou corrompido.");
+      }
+      fs.renameSync(tmpPath, finalPath);
+      return { path: finalPath, filename: safeName, size: totalBytes, source: "ftp" };
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignora
+      }
+      throw err;
+    } finally {
+      client.close();
     }
-    throw err;
-  } finally {
-    client.close();
+  } catch (err) {
+    ftpErr = err;
   }
+
+  if (allowMirror && resolveMirrorRepo()) {
+    return await downloadMirrorPackage(safeName, destDir, { timeoutMs });
+  }
+  throw ftpErr || new Error("Falha ao baixar pacote BDSIA.");
 }
 
 export function listLocalPackages(packagesDir = resolveDatasusDir()) {
@@ -656,6 +769,82 @@ export function listLocalPackages(packagesDir = resolveDatasusDir()) {
  * 3. EXTRATOR 7Z SEGURO (SEM EXECUTAR O .EXE) + PARSER DBF NATIVO
  * ========================================================================== */
 
+function extract7zArchive(archivePath, extractDir) {
+  const candidates = process.platform === "win32"
+    ? [
+        ["tar.exe", ["-xf", archivePath, "-C", extractDir]],
+        ["7z.exe", ["x", "-y", `-o${extractDir}`, archivePath]],
+      ]
+    : [
+        ["bsdtar", ["-xf", archivePath, "-C", extractDir]],
+        ["7zz", ["x", "-y", `-o${extractDir}`, archivePath]],
+        ["7z", ["x", "-y", `-o${extractDir}`, archivePath]],
+        ["7za", ["x", "-y", `-o${extractDir}`, archivePath]],
+        ...(process.platform === "darwin" ? [["tar", ["-xf", archivePath, "-C", extractDir]]] : []),
+      ];
+
+  const errors = [];
+  for (const [bin, args] of candidates) {
+    try {
+      execFileSync(bin, args, { stdio: "pipe", timeout: 60000 });
+      if (fs.readdirSync(extractDir).length > 0) return;
+    } catch (err) {
+      if (err?.code !== "ENOENT") errors.push(`${bin}: ${err.message}`);
+    }
+  }
+
+  // Linux sem 7zip/bsdtar: usa libarchive nativa do sistema via python3 ctypes (pula tabelas gigantes não usadas)
+  const pyScript = [
+    "import ctypes, ctypes.util, os, sys",
+    "arch, out_dir = sys.argv[1], sys.argv[2]",
+    "skip = {'s_fxapac.dbf', 's_cep.dbf'}",
+    "lib_path = ctypes.util.find_library('archive') or 'libarchive.so.13'",
+    "lib = ctypes.CDLL(lib_path)",
+    "lib.archive_read_new.restype = ctypes.c_void_p",
+    "lib.archive_read_support_filter_all.argtypes = [ctypes.c_void_p]",
+    "lib.archive_read_support_format_7zip.argtypes = [ctypes.c_void_p]",
+    "lib.archive_read_open_filename.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]",
+    "lib.archive_read_next_header.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]",
+    "lib.archive_entry_pathname.argtypes = [ctypes.c_void_p]",
+    "lib.archive_entry_pathname.restype = ctypes.c_char_p",
+    "lib.archive_read_data.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]",
+    "lib.archive_read_data.restype = ctypes.c_ssize_t",
+    "lib.archive_read_data_skip.argtypes = [ctypes.c_void_p]",
+    "lib.archive_read_free.argtypes = [ctypes.c_void_p]",
+    "a = lib.archive_read_new()",
+    "lib.archive_read_support_filter_all(a)",
+    "lib.archive_read_support_format_7zip(a)",
+    "if lib.archive_read_open_filename(a, arch.encode('utf-8'), 65536) != 0: raise RuntimeError('archive_read_open_filename falhou')",
+    "entry = ctypes.c_void_p()",
+    "buf = ctypes.create_string_buffer(262144)",
+    "while lib.archive_read_next_header(a, ctypes.byref(entry)) == 0:",
+    "    raw = lib.archive_entry_pathname(entry)",
+    "    if not raw: continue",
+    "    base = os.path.basename(raw.decode('latin1').replace('\\\\', '/'))",
+    "    if not base or base.startswith('.') or base.lower() in skip:",
+    "        lib.archive_read_data_skip(a); continue",
+    "    with open(os.path.join(out_dir, base), 'wb') as f:",
+    "        while True:",
+    "            n = lib.archive_read_data(a, buf, len(buf))",
+    "            if n < 0: raise RuntimeError('erro ao descomprimir ' + base)",
+    "            if n == 0: break",
+    "            f.write(buf.raw[:n])",
+    "lib.archive_read_free(a)",
+  ].join("\n");
+
+  try {
+    execFileSync("python3", ["-c", pyScript, archivePath, extractDir], {
+      stdio: "pipe",
+      timeout: 90000,
+    });
+    if (fs.readdirSync(extractDir).length > 0) return;
+  } catch (err) {
+    errors.push(`libarchive: ${err.message}`);
+  }
+
+  throw new Error(`Falha ao extrair payload 7z (${errors.join(" | ") || "nenhum extrator 7z disponível"})`);
+}
+
 export function extractBdsiaPackage(exePath) {
   if (!fs.existsSync(exePath)) {
     throw new Error(`Pacote BDSIA não encontrado em ${exePath}`);
@@ -675,15 +864,11 @@ export function extractBdsiaPackage(exePath) {
   // Fatia somente o payload 7z embutido; NUNCA executa o binario .exe
   fs.writeFileSync(archivePath, buf.subarray(sigOffset));
 
-  const tarBin = process.platform === "win32" ? "tar.exe" : "tar";
   try {
-    execFileSync(tarBin, ["-xf", archivePath, "-C", extractDir], {
-      stdio: "pipe",
-      timeout: 60000,
-    });
+    extract7zArchive(archivePath, extractDir);
   } catch (err) {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
-    throw new Error(`Falha ao extrair payload 7z com ${tarBin}: ${err.message}`);
+    throw err;
   }
 
   const files = fs.readdirSync(extractDir).sort();
@@ -1217,7 +1402,7 @@ export async function syncDatasusPackage({
         ftpChecked = true;
         const dl = await downloadRemotePackage(filename, packagesDir);
         chosenPath = dl.path;
-        chosenSource = "ftp";
+        chosenSource = dl.source || "ftp";
       }
     } else if (source === "ftp") {
       ftpChecked = true;
@@ -1231,7 +1416,7 @@ export async function syncDatasusPackage({
       } else {
         const dl = await downloadRemotePackage(latest.filename, packagesDir);
         chosenPath = dl.path;
-        chosenSource = "ftp";
+        chosenSource = dl.source || "ftp";
       }
     } else if (source === "local") {
       if (!localPkgs.length) {
@@ -1252,7 +1437,7 @@ export async function syncDatasusPackage({
           } else {
             const dl = await downloadRemotePackage(latest.filename, packagesDir);
             chosenPath = dl.path;
-            chosenSource = "ftp";
+            chosenSource = dl.source || "ftp";
           }
         }
       } catch (err) {
